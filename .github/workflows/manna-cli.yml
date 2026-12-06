@@ -1,0 +1,94 @@
+# Manna's copy of DeckCraft (delosriosmedia/deckcraft): builds the command-line program Manna converts with
+# (`deckcraft-cli info` and `render --all`) for Windows and Mac, from the same branch as the web app, so the
+# slide images, the thumbnails and the projection come from the same renderer (Manna's decision 93). A tag
+# `manna-cli-*` publishes a release Manna downloads at a fixed version, with its hash; a push to the branch or
+# a manual run only leaves the files as artifacts.
+name: Manna cli
+
+on:
+  push:
+    # The branch only builds the artifacts to review; a release needs a manna-cli-* tag.
+    branches: ['manna-cli']
+    tags: ['manna-cli-*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: windows-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            name: macos-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: deckcraft
+      # The fonts DeckCraft draws with (Carlito for Calibri, Liberation for Arial…), at the pin of upstream's
+      # release.yml; .cargo/config.toml finds them next to the repository.
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+          path: craft-fonts
+      - name: Rust
+        shell: bash
+        run: |
+          rustup update stable
+          rustup target add ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        working-directory: deckcraft
+        run: cargo build --release --locked -p deckcraft-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir deckcraft-cli
+          exe=deckcraft-cli; [ "${{ runner.os }}" = Windows ] && exe=deckcraft-cli.exe
+          cp "deckcraft/target/${{ matrix.target }}/release/$exe" deckcraft-cli/
+          cp deckcraft/LICENSE-MIT deckcraft/LICENSE-APACHE deckcraft/NOTICE deckcraft-cli/
+          "deckcraft-cli/$exe" --version || true
+          if [ "${{ runner.os }}" = Windows ]; then 7z a -tzip -bd "deckcraft-cli-manna-${{ matrix.name }}.zip" deckcraft-cli >/dev/null
+          else tar -czf "deckcraft-cli-manna-${{ matrix.name }}.tar.gz" deckcraft-cli; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deckcraft-cli-manna-${{ matrix.name }}
+          path: deckcraft-cli-manna-${{ matrix.name }}.*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Hashes
+        working-directory: dist
+        run: |
+          sha256sum deckcraft-cli-manna-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deckcraft-cli-manna
+          path: dist/*
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" \
+            --title "DeckCraft cli for Manna ($GITHUB_REF_NAME)" \
+            --notes "DeckCraft's command-line program (info and render), built from this tag with craft-fonts 37827ad, for Windows x64 and Mac (Apple silicon and Intel). Manna converts presentations with it, so the images, the thumbnails and the projection come from the same renderer as the web app. DeckCraft is © its authors, MIT or Apache-2.0."
