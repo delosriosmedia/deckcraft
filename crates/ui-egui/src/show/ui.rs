@@ -10,7 +10,7 @@ use super::zoom::{
 };
 use super::{
     Align2, BackKey, Click, Color32, CornerRadius, Key, LinkJump, Pos2, Rect, RenderOpts, Sense, ShapeId, ShapeState, Show, ShowAction, SlideApp,
-    Source, Stroke, TextureHandle, Ui, json, pos2, show_fills_screen, state_for, theme, vec2, viewport_visible,
+    Source, Stroke, TextureHandle, Ui, WEB_PRELOAD_AFTER, json, pos2, show_fills_screen, state_for, theme, vec2, viewport_visible,
 };
 use deckcraft_anim::{StepStamp, TriggerPlay};
 use deckcraft_model::Presentation;
@@ -316,8 +316,18 @@ fn frame_texture(show: &mut Show, f: &Fr, sl: &Sl) -> Option<TextureHandle> {
 }
 
 fn prefetch_next(app: &mut SlideApp, show: &mut Show, f: &Fr, sl: &Sl) {
-    let Fr { doc, doc_uid, now, .. } = *f;
+    let Fr { ctx, doc, doc_uid, now, .. } = *f;
     let Sl { animating, size, .. } = *sl;
+    // A playing clip or GIF is no rest: the web's render would freeze it.
+    let busy = animating || show.trans.is_some() || sl.media.iter().any(|(id, ..)| app.media.is_playing(*id)) || sl.gifs.iter().any(|g| !g.paused);
+    let rested = show.rest.secs((sl.idx, sl.step, size), busy, now);
+    // The web stalls while it renders, so it waits until the slide has rested (and asks for a repaint then).
+    if cfg!(target_arch = "wasm32") && rested < WEB_PRELOAD_AFTER {
+        if !busy {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(WEB_PRELOAD_AFTER - rested));
+        }
+        return;
+    }
     // While this slide rests, render the next one's first frame (not one with GIFs, whose
     // frame depends on when it is entered).
     // A slide with animations gets its backdrop ready while it rests, so they start smoothly.
@@ -328,7 +338,7 @@ fn prefetch_next(app: &mut SlideApp, show: &mut Show, f: &Fr, sl: &Sl) {
         let next = show.state.peek_next(doc);
         let wanted = next.filter(|n| app.media.gifs(doc_uid, doc, *n, now, &app.session.gif_paused).is_empty());
         if let Some(n) = wanted
-            && show.prefetch.as_ref().is_none_or(|p| p.key.slide != n || p.key.size != size || p.key.doc != std::sync::Arc::as_ptr(doc) as usize)
+            && !show.has_prefetch(doc, n, size)
         {
             show.prefetch = start_prefetch(doc, n, size);
         }
