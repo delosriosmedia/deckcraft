@@ -380,6 +380,43 @@ fn the_prefetched_frame_is_the_frame_shown_on_entry() {
     assert_eq!(got.pixels, want.pixels);
 }
 
+/// The web renders ahead on the UI thread, so it must wait for a still slide (not one animating,
+/// in a transition or just changed) and never render the same frame twice.
+#[test]
+fn the_web_preloads_only_once_the_slide_has_rested() {
+    let at = (3, 0, (96, 54));
+    let mut rest = Rest::default();
+    assert!(rest.secs(at, false, 10.0) < WEB_PRELOAD_AFTER, "just arrived");
+    assert!(rest.secs(at, false, 11.1) < WEB_PRELOAD_AFTER, "still too soon");
+    assert!(rest.secs(at, false, 11.3) >= WEB_PRELOAD_AFTER, "rested long enough");
+    // Animating or in a transition: never, and the count starts over afterwards.
+    assert_eq!(rest.secs(at, true, 20.0), 0.0);
+    assert!(rest.secs(at, false, 20.5) < WEB_PRELOAD_AFTER);
+    assert!(rest.secs(at, false, 21.8) >= WEB_PRELOAD_AFTER);
+    // A clip playing (or a GIF animating) counts as busy; once it stops, the wait starts from zero.
+    assert_eq!(rest.secs(at, true, 30.0), 0.0);
+    assert_eq!(rest.secs(at, true, 35.0), 0.0, "still playing, however long");
+    assert!(rest.secs(at, false, 36.0) < WEB_PRELOAD_AFTER, "just stopped");
+    assert!(rest.secs(at, false, 37.1) < WEB_PRELOAD_AFTER);
+    assert!(rest.secs(at, false, 37.3) >= WEB_PRELOAD_AFTER);
+    // A key press (another step) restarts it too.
+    assert!(rest.secs((3, 1, (96, 54)), false, 38.0) < WEB_PRELOAD_AFTER);
+}
+
+#[test]
+fn a_frame_already_prefetched_is_not_rendered_again() {
+    let mut s = deckcraft_engine::Session::with_new();
+    s.execute("slide.new", &json!({"title": "Second"})).unwrap();
+    let doc = s.active().unwrap().doc.clone();
+    let size = (96, 54);
+    let mut show = Show::new(&doc, 0, false, false);
+    assert!(!show.has_prefetch(&doc, 1, size));
+    show.prefetch = start_prefetch(&doc, 1, size);
+    assert!(show.has_prefetch(&doc, 1, size));
+    assert!(!show.has_prefetch(&doc, 0, size), "another slide");
+    assert!(!show.has_prefetch(&doc, 1, (192, 108)), "another size");
+}
+
 /// A glowing full-slide picture in a layout made every animation frame re-render (and re-blur)
 /// the backdrop: 2–3 frames a second. Frames now draw the slide's shapes over the kept
 /// backdrop, and must look the same as a whole-slide render.

@@ -56,6 +56,8 @@ pub struct Show {
     /// The next slide's first frame, rendered in the background while this one is shown so
     /// advancing only uploads it (#240).
     prefetch: Option<Prefetch>,
+    /// How long the slide has stood still, to time the web's ahead-of-time renders.
+    rest: Rest,
     /// The current slide's backdrop, under its animation frames.
     backdrop: Option<Backdrop>,
     blank: Option<Color32>,
@@ -120,6 +122,32 @@ struct Key {
 struct Prefetch {
     key: Key,
     rx: std::sync::mpsc::Receiver<egui::ColorImage>,
+}
+
+/// The web has no threads, so it renders ahead on the UI thread (hundreds of ms) once the slide
+/// has rested this long, clear of the animations and the keypress before it.
+const WEB_PRELOAD_AFTER: f64 = 1.2;
+
+/// Since when the slide, at one (slide, step, size), has been still.
+#[derive(Default)]
+struct Rest {
+    at: Option<(usize, usize, (u32, u32))>,
+    since: f64,
+}
+
+impl Rest {
+    /// Seconds the slide has been still; 0 while `busy` (animating, in a transition, or a clip or GIF playing) or just changed.
+    fn secs(&mut self, at: (usize, usize, (u32, u32)), busy: bool, now: f64) -> f64 {
+        if busy {
+            self.at = None;
+            return 0.0;
+        }
+        if self.at != Some(at) {
+            self.at = Some(at);
+            self.since = now;
+        }
+        now - self.since
+    }
 }
 
 /// What a slide's backdrop was rendered for.
@@ -215,6 +243,7 @@ impl Show {
             overlay: None,
             next_tex: None,
             prefetch: None,
+            rest: Rest::default(),
             backdrop: None,
             blank: None,
             grid: false,
@@ -408,10 +437,14 @@ impl Show {
         img
     }
 
-    /// Start rendering the backdrop for `key` on another thread, unless it is already there or
-    /// on its way. Nothing on the web (no threads): the first animation frame renders it.
+    /// Start rendering the backdrop for `key` on another thread (on the web, render it here and
+    /// now), unless it is already there or on its way.
     fn prefetch_backdrop(&mut self, doc: &std::sync::Arc<Presentation>, key: BackKey) {
-        if cfg!(target_arch = "wasm32") || self.backdrop.as_ref().is_some_and(|b| b.key == key && std::sync::Arc::ptr_eq(&b.doc, doc)) {
+        if self.backdrop.as_ref().is_some_and(|b| b.key == key && std::sync::Arc::ptr_eq(&b.doc, doc)) {
+            return;
+        }
+        if cfg!(target_arch = "wasm32") {
+            self.backdrop(doc, key);
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -421,6 +454,11 @@ impl Show {
             let _ = tx.send(render_backdrop(&worker_doc, key, threads));
         });
         self.backdrop = spawned.ok().map(|_| Backdrop { doc: doc.clone(), key, img: None, rx: Some(rx) });
+    }
+
+    /// Whether slide `n`'s first frame at `size` is already rendered, or on its way.
+    fn has_prefetch(&self, doc: &std::sync::Arc<Presentation>, n: usize, size: (u32, u32)) -> bool {
+        self.prefetch.as_ref().is_some_and(|p| p.key.slide == n && p.key.size == size && p.key.doc == std::sync::Arc::as_ptr(doc) as usize)
     }
 
     fn timeline(&mut self, doc: &Presentation) -> &Timeline {
